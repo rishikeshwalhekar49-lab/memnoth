@@ -136,6 +136,7 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         .route("/vault/history/{name}", get(vault_history))
         .route("/session/current", get(session_current))
         .route("/session/list", get(session_list))
+        .route("/session/{name}", get(session_full))
         .route_layer(middleware::from_fn_with_state(guard, authorize));
 
     // CORS is not the boundary — the bearer token is — so an open origin list
@@ -415,6 +416,10 @@ button[type=submit]{background:var(--accent);border-color:var(--accent);color:#f
 .chain li{margin:6px 0}
 .fact{display:block;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
 .empty{margin:6px 0;color:var(--soft);font-size:14px}
+.conversation{margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.message{margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
+.role{font-weight:600;color:var(--accent);margin-right:6px}
+.content{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 "#;
 
@@ -539,6 +544,35 @@ const PHONE_JS: &str = r##"
         if (session.created_ms) { meta.push(fmtTime(session.created_ms)); }
         if (meta.length) { card.appendChild(el("p", "meta", meta.join(" · "))); }
         if (session.title) { card.appendChild(el("p", "summary", session.title)); }
+        var conv = el("div", "conversation");
+        conv.style.display = "none";
+        card.appendChild(conv);
+        card.style.cursor = "pointer";
+        card.addEventListener("click", function () {
+          if (conv.style.display === "block") {
+            conv.style.display = "none";
+            return;
+          }
+          conv.style.display = "block";
+          clear(conv);
+          conv.appendChild(el("p", "empty", "Loading..."));
+          api("/session/" + encodeURIComponent(session.name)).then(function (data) {
+            clear(conv);
+            var messages = (data && data.messages) || [];
+            if (!messages.length) {
+              conv.appendChild(el("p", "empty", "No messages."));
+              return;
+            }
+            messages.forEach(function (m) {
+              var row = el("div", "message");
+              row.appendChild(el("strong", "role", (m.role || "") + ": "));
+              row.appendChild(el("span", "content", m.content || ""));
+              conv.appendChild(row);
+            });
+          }).catch(function (error) {
+            reportFailure("Session failed: ", error);
+          });
+        });
         sessionsEl.appendChild(card);
       });
     }).catch(function (error) {
@@ -1172,6 +1206,38 @@ async fn session_list(State(state): State<ServerState>) -> impl IntoResponse {
         Ok(outcome) => Json(json!({ "ok": true, "data": outcome.data })).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Full session conversation.
+///
+/// Returns the messages of a named session so the phone page can show the
+/// complete conversation, not just the session name and headline.
+async fn session_full(
+    State(state): State<ServerState>,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    let store = crate::session::SessionStore::new(&state.ctx.sessions_dir);
+    match store.load(&name) {
+        Ok(session) => {
+            let messages: Vec<serde_json::Value> = session
+                .messages
+                .iter()
+                .map(|m| {
+                    json!({
+                        "role": format!("{:?}", m.role).to_lowercase(),
+                        "content": m.content,
+                    })
+                })
+                .collect();
+            Json(json!({ "ok": true, "data": { "name": name, "messages": messages } }))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
             .into_response(),
