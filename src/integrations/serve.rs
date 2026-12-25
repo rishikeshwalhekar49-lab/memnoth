@@ -15,11 +15,11 @@
 
 use axum::{
     Router,
-    extract::{Path, Query, Request, State},
+    extract::{Json, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Json, Response},
-    routing::get,
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -137,6 +137,7 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         .route("/session/current", get(session_current))
         .route("/session/list", get(session_list))
         .route("/session/{name}", get(session_full))
+        .route("/session/{name}/message", post(session_message))
         .route_layer(middleware::from_fn_with_state(guard, authorize));
 
     // CORS is not the boundary — the bearer token is — so an open origin list
@@ -225,6 +226,7 @@ pub async fn run(ctx: &AppContext, args: &crate::cli::ServeArgs) -> Result<Outco
         eprintln!("  GET  /vault/history/{{name}}  - Vault history");
         eprintln!("  GET  /session/current        - Most recent session (serve attaches none)");
         eprintln!("  GET  /session/list           - List sessions");
+        eprintln!("  POST /session/{{name}}/message  - Append a message (write)");
     }
 
     axum::serve(listener, app).await.map_err(|e| {
@@ -417,6 +419,9 @@ button[type=submit]{background:var(--accent);border-color:var(--accent);color:#f
 .fact{display:block;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
 .empty{margin:6px 0;color:var(--soft);font-size:14px}
 .conversation{margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.send-form{display:flex;gap:8px;margin-top:10px}
+.send-input{flex:1;min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card);color:var(--ink);font:inherit}
+.send-button{font:inherit;padding:9px 12px;border:1px solid var(--line);border-radius:9px;background:var(--accent);color:#fff;cursor:pointer}
 .message{margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:8px;background:var(--card)}
 .role{font-weight:600;color:var(--accent);margin-right:6px}
 .content{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px}
@@ -569,6 +574,60 @@ const PHONE_JS: &str = r##"
               row.appendChild(el("span", "content", m.content || ""));
               conv.appendChild(row);
             });
+            var form = el("form", "send-form");
+            var input = el("input", "send-input");
+            input.type = "text";
+            input.placeholder = "Type a message…";
+            input.setAttribute("aria-label", "Message");
+            var sendBtn = el("button", "send-button", "Send");
+            sendBtn.type = "submit";
+            form.appendChild(input);
+            form.appendChild(sendBtn);
+            form.addEventListener("submit", function (event) {
+              event.preventDefault();
+              var text = input.value.trim();
+              if (!text) { return; }
+              input.disabled = true;
+              sendBtn.disabled = true;
+              fetch("/session/" + encodeURIComponent(session.name) + "/message", {
+                method: "POST",
+                headers: {
+                  "Authorization": "Bearer " + token,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({ role: "user", content: text })
+              }).then(function (response) {
+                return response.json().then(function (body) {
+                  if (!response.ok || !body || body.ok !== true) {
+                    throw new Error((body && body.error) || ("HTTP " + response.status));
+                  }
+                  input.value = "";
+                  clear(conv);
+                  conv.appendChild(el("p", "empty", "Loading..."));
+                  api("/session/" + encodeURIComponent(session.name)).then(function (data) {
+                    clear(conv);
+                    var messages = (data && data.messages) || [];
+                    if (!messages.length) {
+                      conv.appendChild(el("p", "empty", "No messages."));
+                      return;
+                    }
+                    messages.forEach(function (m) {
+                      var row = el("div", "message");
+                      row.appendChild(el("strong", "role", (m.role || "") + ": "));
+                      row.appendChild(el("span", "content", m.content || ""));
+                      conv.appendChild(row);
+                    });
+                    conv.appendChild(form);
+                  });
+                });
+              }).catch(function (error) {
+                reportFailure("Send failed: ", error);
+              }).finally(function () {
+                input.disabled = false;
+                sendBtn.disabled = false;
+              });
+            });
+            conv.appendChild(form);
           }).catch(function (error) {
             reportFailure("Session failed: ", error);
           });
@@ -1236,12 +1295,70 @@ async fn session_full(
             Json(json!({ "ok": true, "data": { "name": name, "messages": messages } }))
                 .into_response()
         }
+            Err(e) => (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "ok": false, "error": e.to_string() })),
+    )
+        .into_response(),
+    }
+}
+
+/// Add a message to a session from the phone page.
+///
+/// The phone page previously could only read sessions; this lets a message
+/// typed on the phone be appended to the conversation, so the phone gains
+/// write access to a session.
+async fn session_message(
+    State(state): State<ServerState>,
+    Path(name): Path<String>,
+    Json(body): Json<SessionMessageBody>,
+) -> impl IntoResponse {
+    let store = crate::session::SessionStore::new(&state.ctx.sessions_dir);
+    let mut session = match store.load(&name) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let role = match body.role.as_str() {
+        "assistant" => memnoth_session::Role::Assistant,
+        "system" => memnoth_session::Role::System,
+        "tool" => memnoth_session::Role::Tool,
+        _ => memnoth_session::Role::User,
+    };
+    let content = body.content.trim();
+    if content.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "message content cannot be empty" })),
+        )
+            .into_response();
+    }
+    session.messages.push(memnoth_session::Message::new(role, content));
+    match store.save(&session) {
+        Ok(_) => Json(json!({ "ok": true, "data": { "name": name } })).into_response(),
         Err(e) => (
-            StatusCode::NOT_FOUND,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
         )
             .into_response(),
     }
+}
+
+/// Body for `/session/{name}/message`.
+#[derive(Deserialize)]
+struct SessionMessageBody {
+    #[serde(default = "default_role")]
+    role: String,
+    content: String,
+}
+
+fn default_role() -> String {
+    "user".to_string()
 }
 
 /// Query parameters for search.
